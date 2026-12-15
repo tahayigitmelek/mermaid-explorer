@@ -1,4 +1,5 @@
 import { tokenizeMermaid } from './code-tools';
+import { EditHistory, type Snapshot } from './edit-history';
 
 export interface CodeEditorOptions {
 	lineNumbers: boolean;
@@ -7,7 +8,8 @@ export interface CodeEditorOptions {
 
 /**
  * A plain textarea with colored code drawn underneath and line numbers beside it.
- * The textarea stays the real editor, so typing, undo, selection and mobile keyboards work as usual.
+ * The textarea stays the real editor, so typing, selection and mobile keyboards work as usual.
+ * Undo and redo come from the editor's own history, which also covers the text it inserts itself.
  */
 export class CodeEditor {
 	readonly el: HTMLElement;
@@ -18,6 +20,9 @@ export class CodeEditor {
 	private flashLine: number | null = null;
 	private flashTimer: number | null = null;
 	private lineCount = 0;
+	private history: EditHistory;
+	/** True while an undo or redo puts text back, so that it isn't recorded as a new edit. */
+	private restoring = false;
 
 	constructor(parent: HTMLElement, private readonly options: CodeEditorOptions) {
 		this.el = parent.createDiv({ cls: 'mermaid-helper-editor' });
@@ -36,7 +41,52 @@ export class CodeEditor {
 		});
 
 		this.textarea.addEventListener('scroll', () => this.syncScroll());
-		this.textarea.addEventListener('input', () => this.refresh());
+		this.history = new EditHistory(this.snapshot());
+		this.textarea.addEventListener('input', (event) => {
+			this.refresh();
+			if (this.restoring) return;
+			const kind = event instanceof InputEvent ? event.inputType : '';
+			const typing = kind === 'insertText' || kind === 'deleteContentBackward' || kind === 'deleteContentForward';
+			this.history.record(this.snapshot(), typing, Date.now());
+		});
+		this.textarea.addEventListener('keydown', (event) => {
+			const mod = event.metaKey || event.ctrlKey;
+			const key = event.key.toLowerCase();
+			if (mod && key === 'z') {
+				event.preventDefault();
+				this.restore(event.shiftKey ? this.history.redo() : this.history.undo());
+			} else if (event.ctrlKey && !event.metaKey && key === 'y') {
+				event.preventDefault();
+				this.restore(this.history.redo());
+			}
+		});
+		// Undo and Redo from the app menu
+		this.textarea.addEventListener('beforeinput', (event) => {
+			if (event.inputType !== 'historyUndo' && event.inputType !== 'historyRedo') return;
+			event.preventDefault();
+			this.restore(event.inputType === 'historyUndo' ? this.history.undo() : this.history.redo());
+		});
+	}
+
+	/** Replace the selection with `text` (or insert it at the cursor), as one undo step. */
+	insert(text: string): void {
+		const { selectionStart, selectionEnd } = this.textarea;
+		this.textarea.setRangeText(text, selectionStart, selectionEnd, 'end');
+		this.textarea.dispatchEvent(new Event('input', { bubbles: true }));
+	}
+
+	private snapshot(): Snapshot {
+		return { value: this.textarea.value, start: this.textarea.selectionStart, end: this.textarea.selectionEnd };
+	}
+
+	private restore(snapshot: Snapshot | null): void {
+		if (!snapshot) return;
+		this.restoring = true;
+		this.textarea.value = snapshot.value;
+		this.textarea.setSelectionRange(snapshot.start, snapshot.end);
+		// let the modal redraw the preview, without recording the change
+		this.textarea.dispatchEvent(new Event('input', { bubbles: true }));
+		this.restoring = false;
 	}
 
 	get value(): string {
@@ -45,6 +95,7 @@ export class CodeEditor {
 
 	set value(code: string) {
 		this.textarea.value = code;
+		this.history = new EditHistory(this.snapshot());
 		this.refresh();
 	}
 

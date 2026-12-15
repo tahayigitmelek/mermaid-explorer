@@ -298,14 +298,8 @@ export class DiagramModal extends Modal {
 		this.textarea.setSelectionRange(from, from + changed.length);
 	}
 
-	/** Insert like typing, so the browser's undo history keeps working. */
+	/** Insert text at the cursor as one undo step. */
 	private insertText(text: string): void {
-		// execCommand is the only way to change a textarea and keep its native undo history.
-		// eslint-disable-next-line @typescript-eslint/no-deprecated
-		const inserted = activeDocument.execCommand('insertText', false, text);
-		if (!inserted) {
-			this.textarea.setRangeText(text, this.textarea.selectionStart, this.textarea.selectionEnd, 'end');
-			this.onCodeChange();
-		}
+		this.editor.insert(text);
 	}
 }
