@@ -1,174 +1,65 @@
-import { App, PluginSettingTab, Setting } from 'obsidian';
-import type MermaidExplorerPlugin from './main';
-import type { MermaidExplorerSettings } from './types';
+// Plugin options. Kept free of Obsidian imports so they can be tested on their own.
 
-export const DEFAULT_SETTINGS: MermaidExplorerSettings = {
-	autoIndexing: false,
-	refreshIntervalMinutes: 0,
-	liveSynchronization: true,
-	generateThumbnails: false,
-	defaultZoomLevel: 1,
-	defaultLayout: 'viewer',
-	exportScale: 2,
-	exportBackground: '#ffffff',
-};
+export type DiagramAlign = 'left' | 'center' | 'right';
+export type DiagramWidth = 'natural' | 'fit' | 'full';
+export type EditButtonMode = 'hover' | 'always' | 'never';
 
-export class MermaidExplorerSettingTab extends PluginSettingTab {
-	private readonly plugin: MermaidExplorerPlugin;
-
-	constructor(app: App, plugin: MermaidExplorerPlugin) {
-		super(app, plugin);
-		this.plugin = plugin;
-	}
-
-	display(): void {
-		const { containerEl } = this;
-		containerEl.empty();
-
-		new Setting(containerEl).setName('Indexing and previews').setHeading();
-
-		let refreshIntervalInput: HTMLInputElement | null = null;
-
-		new Setting(containerEl)
-			.setName('Scheduled refresh')
-			.setDesc('Refresh the cached diagram index in the background at the interval below.')
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.autoIndexing)
-					.onChange(async (value) => {
-						this.plugin.settings.autoIndexing = value;
-						if (value && this.plugin.settings.refreshIntervalMinutes <= 0) {
-							this.plugin.settings.refreshIntervalMinutes = 30;
-							if (refreshIntervalInput) {
-								refreshIntervalInput.value = '30';
-							}
-						}
-						await this.plugin.saveSettings();
-					}),
-			);
-
-		new Setting(containerEl)
-			.setName('Refresh interval')
-			.setDesc('Minutes between scheduled refreshes. Set to 0 to disable background refresh.')
-			.addText((text) => {
-				refreshIntervalInput = text.inputEl;
-				text.inputEl.setAttr('type', 'number');
-				text.inputEl.setAttr('min', '0');
-				text.inputEl.setAttr('max', '1440');
-				text.inputEl.setAttr('step', '1');
-				text
-					.setPlaceholder('30')
-					.setValue(String(this.plugin.settings.refreshIntervalMinutes))
-					.onChange(async (value) => {
-						const interval = normalizeRefreshInterval(value);
-						this.plugin.settings.refreshIntervalMinutes = interval;
-						this.plugin.settings.autoIndexing = this.plugin.settings.autoIndexing && interval > 0;
-						await this.plugin.saveSettings();
-					});
-			});
-
-		new Setting(containerEl)
-			.setName('Refresh now')
-			.setDesc('Scan the vault once, then save the diagram index to the local cache.')
-			.addButton((button) =>
-				button
-					.setButtonText('Refresh now')
-					.setCta()
-					.onClick(async () => {
-						button.setDisabled(true);
-						try {
-							await this.plugin.refreshIndex(true);
-						} finally {
-							button.setDisabled(false);
-						}
-					}),
-			);
-
-		new Setting(containerEl)
-			.setName('Live synchronization')
-			.setDesc('Save edits from Mermaid explorer back to the source note.')
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.liveSynchronization)
-					.onChange(async (value) => {
-						this.plugin.settings.liveSynchronization = value;
-						await this.plugin.saveSettings();
-					}),
-			);
-
-		new Setting(containerEl)
-			.setName('Thumbnail generation')
-			.setDesc('Render small previews in the diagram list.')
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.generateThumbnails)
-					.onChange(async (value) => {
-						this.plugin.settings.generateThumbnails = value;
-						await this.plugin.saveSettings();
-						this.plugin.refreshExplorerViews();
-					}),
-			);
-
-		new Setting(containerEl)
-			.setName('Default zoom level')
-			.setDesc('Set the initial zoom level for diagram previews.')
-			.addSlider((slider) =>
-				slider
-					.setLimits(0.4, 2.5, 0.1)
-					.setValue(this.plugin.settings.defaultZoomLevel)
-					.onChange(async (value) => {
-						this.plugin.settings.defaultZoomLevel = value;
-						await this.plugin.saveSettings();
-					}),
-			);
-
-		new Setting(containerEl)
-			.setName('Default view')
-			.setDesc('Choose the first panel shown when Mermaid explorer opens.')
-			.addDropdown((dropdown) =>
-				dropdown
-					.addOption('viewer', 'Viewer')
-					.addOption('editor', 'Editor')
-					.addOption('dashboard', 'Dashboard')
-					.setValue(this.plugin.settings.defaultLayout)
-					.onChange(async (value) => {
-						this.plugin.settings.defaultLayout = value as MermaidExplorerSettings['defaultLayout'];
-						await this.plugin.saveSettings();
-					}),
-			);
-
-		new Setting(containerEl)
-			.setName('PNG export scale')
-			.setDesc('Increase exported PNG resolution.')
-			.addSlider((slider) =>
-				slider
-					.setLimits(1, 4, 0.5)
-					.setValue(this.plugin.settings.exportScale)
-					.onChange(async (value) => {
-						this.plugin.settings.exportScale = value;
-						await this.plugin.saveSettings();
-					}),
-			);
-
-		new Setting(containerEl)
-			.setName('Export background')
-			.setDesc('Background color used for PNG exports.')
-			.addText((text) =>
-				text
-					.setValue(this.plugin.settings.exportBackground)
-					.onChange(async (value) => {
-						this.plugin.settings.exportBackground = value.trim() || '#ffffff';
-						await this.plugin.saveSettings();
-					}),
-			);
-	}
+export interface MermaidHelperSettings {
+	/** Where diagrams sit in notes. */
+	align: DiagramAlign;
+	/** natural: Mermaid's own size; fit: shrink to the note width; full: stretch to the note width. */
+	width: DiagramWidth;
+	/** When the pencil button shows on diagrams in notes. */
+	editButton: EditButtonMode;
+	/** Diagram type a new diagram starts from. */
+	defaultTemplate: string;
+	/** Line numbers next to the code. */
+	lineNumbers: boolean;
+	/** Colored code. */
+	highlight: boolean;
 }
 
-function normalizeRefreshInterval(value: string): number {
-	const parsed = Number.parseInt(value, 10);
-	if (!Number.isFinite(parsed)) {
-		return 0;
-	}
+export const DEFAULT_SETTINGS: Readonly<MermaidHelperSettings> = Object.freeze({
+	align: 'center',
+	width: 'natural',
+	editButton: 'hover',
+	defaultTemplate: 'flowchart',
+	lineNumbers: true,
+	highlight: true,
+});
 
-	return Math.min(1440, Math.max(0, parsed));
+const ALIGNS: readonly DiagramAlign[] = ['left', 'center', 'right'];
+const WIDTHS: readonly DiagramWidth[] = ['natural', 'fit', 'full'];
+const EDIT_BUTTONS: readonly EditButtonMode[] = ['hover', 'always', 'never'];
+
+const oneOf = <T extends string>(value: unknown, allowed: readonly T[], fallback: T): T =>
+	typeof value === 'string' && (allowed as readonly string[]).includes(value) ? (value as T) : fallback;
+const bool = (value: unknown, fallback: boolean) => (typeof value === 'boolean' ? value : fallback);
+
+/** Saved data (possibly old, partial or hand-edited) to complete, valid options. */
+export function normalizeSettings(raw: unknown, templateIds: readonly string[]): MermaidHelperSettings {
+	const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+	const fallbackTemplate = templateIds.includes(DEFAULT_SETTINGS.defaultTemplate)
+		? DEFAULT_SETTINGS.defaultTemplate
+		: (templateIds[0] ?? DEFAULT_SETTINGS.defaultTemplate);
+	return {
+		align: oneOf(r.align, ALIGNS, DEFAULT_SETTINGS.align),
+		width: oneOf(r.width, WIDTHS, DEFAULT_SETTINGS.width),
+		editButton: oneOf(r.editButton, EDIT_BUTTONS, DEFAULT_SETTINGS.editButton),
+		defaultTemplate: oneOf(r.defaultTemplate, templateIds, fallbackTemplate),
+		lineNumbers: bool(r.lineNumbers, DEFAULT_SETTINGS.lineNumbers),
+		highlight: bool(r.highlight, DEFAULT_SETTINGS.highlight),
+	};
 }
+
+/** Classes on <body> that place and size the diagrams in notes. */
+export function bodyClasses(s: MermaidHelperSettings): string[] {
+	return [`mermaid-helper-align-${s.align}`, `mermaid-helper-width-${s.width}`, `mermaid-helper-edit-${s.editButton}`];
+}
+
+/** Every class bodyClasses can produce, to clear the old ones. */
+export const ALL_BODY_CLASSES: readonly string[] = [
+	...ALIGNS.map((a) => `mermaid-helper-align-${a}`),
+	...WIDTHS.map((w) => `mermaid-helper-width-${w}`),
+	...EDIT_BUTTONS.map((e) => `mermaid-helper-edit-${e}`),
+];

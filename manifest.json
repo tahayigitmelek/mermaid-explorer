@@ -1,9 +1,9 @@
 {
 	"id": "mermaid-explorer",
 	"name": "Mermaid Explorer",
-	"version": "1.0.1",
-	"minAppVersion": "1.11.4",
-	"description": "Discover, browse, preview, edit, and export every Mermaid diagram in your vault.",
+	"version": "1.1.0",
+	"minAppVersion": "1.13.0",
+	"description": "Edit and insert Mermaid diagrams in your notes with a live preview.",
 	"author": "Taha Yiğit Melek",
 	"authorUrl": "https://github.com/tahayigitmelek",
 	"isDesktopOnly": false

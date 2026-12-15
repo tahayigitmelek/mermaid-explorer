@@ -1,254 +1,186 @@
-import { Notice, Plugin, TFile, WorkspaceLeaf } from 'obsidian';
-import { registerCommands } from './commands';
-import { MermaidIndexer } from './indexing/indexer';
-import { createPluginData, readPluginData } from './pluginData';
-import { DEFAULT_SETTINGS, MermaidExplorerSettingTab } from './settings';
-import { MermaidSynchronizer } from './sync/synchronizer';
-import type { CacheLoadResult } from './indexing/indexer';
-import type { MermaidExplorerSettings, MermaidIndexCache } from './types';
-import { VIEW_TYPE_MERMAID_EXPLORER } from './types';
-import { MermaidExplorerView } from './ui/MermaidExplorerView';
+import { Editor, MarkdownView, Notice, Plugin, TFile } from 'obsidian';
+import { DiagramModal } from './diagram-modal';
+import { livePreviewButtons, readingViewButtons } from './edit-buttons';
+import {
+	applyLineEdit,
+	blockAtLine,
+	buildFence,
+	findMermaidBlocks,
+	lineEditToRange,
+	locateBlock,
+	planBlockEdit,
+	planInsertion,
+	splitLines,
+} from './mermaid-blocks';
+import type { LineEdit, MermaidBlock } from './mermaid-blocks';
+import { ALL_BODY_CLASSES, bodyClasses, normalizeSettings } from './settings';
+import type { MermaidHelperSettings } from './settings';
+import { MermaidHelperSettingTab } from './settings-tab';
+import { TEMPLATES } from './templates';
 
-export default class MermaidExplorerPlugin extends Plugin {
-	settings!: MermaidExplorerSettings;
-	indexer!: MermaidIndexer;
-	synchronizer!: MermaidSynchronizer;
-	private indexCache: MermaidIndexCache | undefined;
-	private refreshIntervalId: number | null = null;
-	private cacheSaveTimer: number | null = null;
-	private cacheHydrationTimer: number | null = null;
-	private cacheHydrationAttempts = 0;
-	private indexCacheHydrated = false;
-	private vaultEventsRegistered = false;
+const TEMPLATE_IDS = TEMPLATES.map((t) => t.id);
+
+export default class MermaidHelperPlugin extends Plugin {
+	options!: MermaidHelperSettings;
 
 	async onload(): Promise<void> {
-		await this.loadSettings();
+		this.options = normalizeSettings(await this.loadData(), TEMPLATE_IDS);
+		this.addSettingTab(new MermaidHelperSettingTab(this.app, this));
+		this.applyBodyClasses(activeDocument.body);
+		this.registerEvent(this.app.workspace.on('window-open', (win) => this.applyBodyClasses(win.doc.body)));
 
-		this.indexer = new MermaidIndexer(this.app, this);
-		this.hydrateIndexCache(false);
-		this.synchronizer = new MermaidSynchronizer(this.app, this.indexer);
+		this.addCommand({
+			id: 'insert-diagram',
+			name: 'Insert diagram',
+			icon: 'workflow',
+			editorCallback: (editor) => this.openInsert(editor),
+		});
 
-		this.registerView(
-			VIEW_TYPE_MERMAID_EXPLORER,
-			(leaf: WorkspaceLeaf) => new MermaidExplorerView(leaf, this),
+		this.addCommand({
+			id: 'edit-diagram',
+			name: 'Edit diagram',
+			icon: 'pencil',
+			editorCheckCallback: (checking, editor, ctx) => {
+				const block = blockAtLine(findMermaidBlocks(editor.getValue()), editor.getCursor().line);
+				if (!block || !ctx.file) return false;
+				if (!checking) this.openEdit(ctx.file, block);
+				return true;
+			},
+		});
+
+		this.registerEvent(
+			this.app.workspace.on('editor-menu', (menu, editor, info) => {
+				const file = info.file;
+				if (!file) return;
+				const block = blockAtLine(findMermaidBlocks(editor.getValue()), editor.getCursor().line);
+				menu.addItem((item) => {
+					if (block) {
+						item.setTitle('Edit diagram').setIcon('pencil').onClick(() => this.openEdit(file, block));
+					} else {
+						item.setTitle('Insert diagram').setIcon('workflow').onClick(() => this.openInsert(editor));
+					}
+				});
+			}),
 		);
 
-		this.addRibbonIcon('workflow', 'Open Mermaid explorer', () => {
-			void this.activateView();
-		});
-
-		registerCommands(this);
-		this.addSettingTab(new MermaidExplorerSettingTab(this.app, this));
-		this.register(this.indexer.onCacheChange(() => this.queueIndexCacheSave()));
-		this.scheduleAutomaticRefresh();
-		this.app.workspace.onLayoutReady(() => {
-			this.hydrateIndexCache(false);
-			this.registerIndexerVaultEvents();
-		});
-		this.registerEvent(this.app.metadataCache.on('resolved', () => this.hydrateIndexCache(false)));
-
-		this.register(() => this.clearRefreshInterval());
-		this.register(() => this.clearCacheSaveTimer());
-		this.register(() => this.clearCacheHydrationTimer());
-	}
-
-	onunload(): void {}
-
-	async activateView(): Promise<void> {
-		let leaf = this.getRootExplorerLeaf();
-		this.detachNonRootExplorerLeaves(leaf);
-
-		if (!leaf) {
-			leaf = this.app.workspace.getLeaf('tab');
-		}
-
-		await leaf.setViewState({
-			type: VIEW_TYPE_MERMAID_EXPLORER,
-			active: true,
-		});
-		await this.app.workspace.revealLeaf(leaf);
-		void this.app.workspace.requestSaveLayout();
-	}
-
-	private getRootExplorerLeaf(): WorkspaceLeaf | null {
-		let explorerLeaf: WorkspaceLeaf | null = null;
-		this.app.workspace.iterateRootLeaves((leaf) => {
-			if (!explorerLeaf && leaf.getViewState().type === VIEW_TYPE_MERMAID_EXPLORER) {
-				explorerLeaf = leaf;
-			}
-		});
-
-		return explorerLeaf;
-	}
-
-	private detachNonRootExplorerLeaves(rootLeaf: WorkspaceLeaf | null): void {
-		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_MERMAID_EXPLORER)) {
-			if (leaf !== rootLeaf) {
-				leaf.detach();
-			}
-		}
-	}
-
-	async openDiagramForFile(filePath: string): Promise<void> {
-		await this.activateView();
-		const file = this.app.vault.getAbstractFileByPath(filePath);
-		if (file instanceof TFile) {
-			await this.indexer.indexFile(file);
-		}
-
-		const diagram = this.indexer.getDiagrams().find((item) => item.filePath === filePath);
-		const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_MERMAID_EXPLORER)[0];
-		const view = leaf?.view;
-
-		if (diagram && view instanceof MermaidExplorerView) {
-			view.selectDiagram(diagram.id);
-			return;
-		}
-
-		new Notice('No Mermaid diagrams found in the current note.');
-	}
-
-	async refreshIndex(userInitiated = false): Promise<void> {
-		const result = await this.indexer.reindexVault();
-		if (result === 'busy') {
-			if (userInitiated) {
-				new Notice('Mermaid diagram refresh is already running.');
-			}
-			return;
-		}
-
-		if (result === 'failed') {
-			return;
-		}
-
-		await this.saveIndexCache(true);
-		this.indexCacheHydrated = true;
-		this.cacheHydrationAttempts = 0;
-		if (userInitiated) {
-			new Notice('Mermaid diagram index refreshed.');
-		}
-	}
-
-	refreshExplorerViews(): void {
-		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_MERMAID_EXPLORER)) {
-			if (leaf.view instanceof MermaidExplorerView) {
-				leaf.view.refresh();
-			}
-		}
-	}
-
-	async loadSettings(): Promise<void> {
-		const data = readPluginData(await this.loadData());
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, data.settings);
-		this.indexCache = data.indexCache;
-	}
-
-	async saveSettings(): Promise<void> {
-		await this.savePluginData();
-		this.scheduleAutomaticRefresh();
-	}
-
-	private scheduleAutomaticRefresh(): void {
-		this.clearRefreshInterval();
-		if (!this.settings.autoIndexing || this.settings.refreshIntervalMinutes <= 0) {
-			return;
-		}
-
-		const intervalMs = this.settings.refreshIntervalMinutes * 60 * 1000;
-		this.refreshIntervalId = window.setInterval(() => {
-			void this.refreshIndex(false);
-		}, intervalMs);
-	}
-
-	private registerIndexerVaultEvents(): void {
-		if (this.vaultEventsRegistered) {
-			return;
-		}
-
-		this.vaultEventsRegistered = true;
-		this.indexer.registerVaultEvents();
-	}
-
-	private hydrateIndexCache(finalAttempt: boolean): void {
-		if (!this.indexCache || this.indexCacheHydrated) {
-			return;
-		}
-
-		this.clearCacheHydrationTimer();
-		this.cacheHydrationAttempts += 1;
-		const result = this.indexer.loadCache(this.indexCache);
-		if (this.shouldFinishCacheHydration(result, finalAttempt)) {
-			this.indexCacheHydrated = true;
-		} else {
-			this.scheduleCacheHydrationRetry();
-		}
-
-		if (result.loadedDiagrams > 0) {
-			this.refreshExplorerViews();
-		}
-	}
-
-	private shouldFinishCacheHydration(result: CacheLoadResult, finalAttempt: boolean): boolean {
-		const cachedDiagrams = this.indexCache?.diagrams.length ?? 0;
-		return (
-			cachedDiagrams === 0 ||
-			result.skippedDiagrams === 0 ||
-			finalAttempt ||
-			this.cacheHydrationAttempts >= 10
+		const openAt = (file: TFile, line: number, text?: string) => void this.openEditAtLine(file, line, text);
+		this.registerMarkdownPostProcessor(
+			readingViewButtons((path) => {
+				const file = this.app.vault.getAbstractFileByPath(path);
+				return file instanceof TFile ? file : null;
+			}, openAt),
 		);
+		this.registerEditorExtension(livePreviewButtons(openAt));
 	}
 
-	private scheduleCacheHydrationRetry(): void {
-		this.cacheHydrationTimer = window.setTimeout(() => {
-			this.hydrateIndexCache(false);
-		}, 750);
+	onunload(): void {
+		this.forEachBody((body) => body.removeClasses([...ALL_BODY_CLASSES]));
 	}
 
-	private queueIndexCacheSave(): void {
-		this.clearCacheSaveTimer();
-		this.cacheSaveTimer = window.setTimeout(() => {
-			void this.saveIndexCache(false);
-		}, 1000);
+	async updateOptions(patch: Partial<MermaidHelperSettings>): Promise<void> {
+		this.options = normalizeSettings({ ...this.options, ...patch }, TEMPLATE_IDS);
+		await this.saveData(this.options);
+		this.forEachBody((body) => this.applyBodyClasses(body));
 	}
 
-	private async saveIndexCache(force = false): Promise<void> {
-		this.clearCacheSaveTimer();
-		const nextCache = this.indexer.toCache();
-		if (!force && this.shouldKeepExistingIndexCache(nextCache)) {
+	/** Alignment, size and edit button mode of diagrams in notes, as classes on <body>. */
+	private applyBodyClasses(body: HTMLElement): void {
+		body.removeClasses([...ALL_BODY_CLASSES]);
+		body.addClasses(bodyClasses(this.options));
+	}
+
+	/** The main window and every pop-out window. */
+	private forEachBody(fn: (body: HTMLElement) => void): void {
+		const bodies = new Set<HTMLElement>([activeDocument.body]);
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			const body = leaf.view.containerEl.ownerDocument?.body;
+			if (body) bodies.add(body);
+		});
+		bodies.forEach(fn);
+	}
+
+	private openInsert(editor: Editor): void {
+		const template = TEMPLATES.find((t) => t.id === this.options.defaultTemplate) ?? TEMPLATES[0];
+		new DiagramModal(this.app, {
+			mode: 'insert',
+			settings: this.options,
+			code: template?.code ?? 'flowchart TD\n    A --> B',
+			onSubmit: async (code) => {
+				const edit = planInsertion(splitLines(editor.getValue()), editor.getCursor().line, buildFence(code));
+				this.applyToEditor(editor, edit);
+				const lastLine = Math.min(edit.fromLine + edit.lines.length - 1, editor.lastLine());
+				editor.setCursor({ line: lastLine, ch: editor.getLine(lastLine).length });
+				editor.focus();
+				return true;
+			},
+		}).open();
+	}
+
+	private async openEditAtLine(file: TFile, line: number, text?: string): Promise<void> {
+		const source = text ?? (await this.app.vault.cachedRead(file));
+		const blocks = findMermaidBlocks(source);
+		// A rendered block reports its first line; fall back to the next block below it.
+		const block = blockAtLine(blocks, line) ?? blocks.find((item) => item.startLine >= line) ?? null;
+		if (!block) {
+			new Notice('Could not find this diagram in the note.');
 			return;
 		}
-
-		this.indexCache = nextCache;
-		await this.savePluginData();
+		this.openEdit(file, block);
 	}
 
-	private shouldKeepExistingIndexCache(nextCache: MermaidIndexCache): boolean {
-		const existingDiagrams = this.indexCache?.diagrams.length ?? 0;
-		return !this.indexCacheHydrated && existingDiagrams > 0 && nextCache.diagrams.length === 0;
+	private openEdit(file: TFile, original: MermaidBlock): void {
+		new DiagramModal(this.app, {
+			mode: 'edit',
+			settings: this.options,
+			code: original.code,
+			onSubmit: (code) => this.saveBlock(file, original, code),
+		}).open();
 	}
 
-	private async savePluginData(): Promise<void> {
-		await this.saveData(createPluginData(this.settings, this.indexCache));
-	}
+	/**
+	 * Write new code into the block it came from. Nothing is written when that block
+	 * changed in the meantime, so a different diagram can never be overwritten.
+	 */
+	private async saveBlock(file: TFile, original: MermaidBlock, code: string): Promise<boolean> {
+		const changedNotice = () =>
+			new Notice('This diagram was changed in the note after you opened it. Nothing was saved.');
 
-	private clearRefreshInterval(): void {
-		if (this.refreshIntervalId !== null) {
-			window.clearInterval(this.refreshIntervalId);
-			this.refreshIntervalId = null;
+		const editor = this.findSourceEditor(file);
+		if (editor) {
+			const block = locateBlock(editor.getValue(), original);
+			if (!block) {
+				changedNotice();
+				return false;
+			}
+			this.applyToEditor(editor, planBlockEdit(block, code));
+			return true;
 		}
+
+		let saved = false;
+		await this.app.vault.process(file, (data) => {
+			const block = locateBlock(data, original);
+			if (!block) return data;
+			saved = true;
+			return applyLineEdit(data, planBlockEdit(block, code));
+		});
+		if (!saved) changedNotice();
+		return saved;
 	}
 
-	private clearCacheSaveTimer(): void {
-		if (this.cacheSaveTimer !== null) {
-			window.clearTimeout(this.cacheSaveTimer);
-			this.cacheSaveTimer = null;
+	/** An open editor for the note, so saving goes through its undo history. */
+	private findSourceEditor(file: TFile): Editor | null {
+		for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+			const view = leaf.view;
+			if (view instanceof MarkdownView && view.file === file && view.getMode() === 'source') {
+				return view.editor;
+			}
 		}
+		return null;
 	}
 
-	private clearCacheHydrationTimer(): void {
-		if (this.cacheHydrationTimer !== null) {
-			window.clearTimeout(this.cacheHydrationTimer);
-			this.cacheHydrationTimer = null;
-		}
+	private applyToEditor(editor: Editor, edit: LineEdit): void {
+		const lineLengths = Array.from({ length: editor.lineCount() }, (_, line) => editor.getLine(line).length);
+		const range = lineEditToRange(edit, lineLengths);
+		editor.replaceRange(range.text, range.from, range.to);
 	}
 }

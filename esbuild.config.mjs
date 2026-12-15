@@ -1,4 +1,6 @@
 import esbuild from 'esbuild';
+import fs from 'node:fs';
+import path from 'node:path';
 import process from 'process';
 import { builtinModules } from 'node:module';
 
@@ -9,6 +11,28 @@ if you want to view the source, please visit the github repository of this plugi
 `;
 
 const prod = process.argv[2] === 'production';
+
+// Local development only: after each successful build, copy the plugin into an Obsidian vault.
+// The target is OBSIDIAN_PLUGINS_DIR, or the path in the git-ignored .vault-plugins-dir file
+// (a vault's .obsidian/plugins folder). With neither set, nothing is copied.
+const vaultPluginsDir = process.env.OBSIDIAN_PLUGINS_DIR
+	?? (fs.existsSync('.vault-plugins-dir') ? fs.readFileSync('.vault-plugins-dir', 'utf8').trim() : '');
+
+const installToVault = {
+	name: 'install-to-vault',
+	setup(build) {
+		build.onEnd((result) => {
+			if (!vaultPluginsDir || result.errors.length > 0) return;
+			const { id } = JSON.parse(fs.readFileSync('manifest.json', 'utf8'));
+			const target = path.join(vaultPluginsDir, id);
+			fs.mkdirSync(target, { recursive: true });
+			for (const file of ['main.js', 'manifest.json', 'styles.css']) {
+				if (fs.existsSync(file)) fs.copyFileSync(file, path.join(target, file));
+			}
+			console.log(`Installed into ${target}`);
+		});
+	},
+};
 
 const context = await esbuild.context({
 	banner: {
@@ -37,6 +61,7 @@ const context = await esbuild.context({
 	logLevel: 'info',
 	sourcemap: prod ? false : 'inline',
 	treeShaking: true,
+	plugins: [installToVault],
 	outfile: 'main.js',
 	minify: prod,
 });

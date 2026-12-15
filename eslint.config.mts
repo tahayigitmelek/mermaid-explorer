@@ -19,10 +19,16 @@ export default tseslint.config(
 		languageOptions: {
 			globals: {
 				...globals.browser,
+				// helpers Obsidian adds to the global scope
+				activeDocument: 'readonly',
+				activeWindow: 'readonly',
+				createDiv: 'readonly',
+				createEl: 'readonly',
+				createSpan: 'readonly',
 			},
 			parserOptions: {
 				projectService: {
-					allowDefaultProject: ['eslint.config.mts', 'manifest.json'],
+					allowDefaultProject: ['eslint.config.mts', 'manifest.json', 'tests/*.ts'],
 				},
 				tsconfigRootDir: import.meta.dirname,
 				extraFileExtensions: ['.json'],
@@ -30,4 +36,12 @@ export default tseslint.config(
 		},
 	},
 	...obsidianmd.configs.recommended,
+	{
+		// tests run in Node (node --test), not inside Obsidian
+		files: ['tests/**/*.ts'],
+		rules: {
+			'import/no-nodejs-modules': 'off',
+			'@typescript-eslint/no-floating-promises': 'off',
+		},
+	},
 );
